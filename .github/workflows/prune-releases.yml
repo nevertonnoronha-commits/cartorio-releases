@@ -1,0 +1,104 @@
+name: Manter só as N releases mais recentes
+
+# Dispara sozinho toda vez que uma release é publicada (inclusive pelo
+# Ctrl+Shift+P do app, que cria a release pela API do GitHub) e apaga as
+# antigas, deixando apenas as N mais recentes por ordem de versão.
+#
+# POR QUE ISSO EXISTE
+#   Cada release guarda um instalador de ~95 MB, e as versões até a 1.0.37
+#   carregavam a SUPABASE_SERVICE_ROLE_KEY embutida em texto claro. Este repo
+#   é PÚBLICO. Manter histórico aqui é distribuir credencial.
+#
+# POR QUE NUNCA APAGA TUDO
+#   O electron-updater lê o latest.yml da release mais recente. Se o repo
+#   ficar sem nenhuma release, todo app instalado passa a receber 404 e fica
+#   travado para sempre — sem conseguir nem chegar na versão nova. Por isso
+#   há uma guarda dura: se o cálculo mandar apagar tudo, o job falha.
+#
+#   A penúltima é mantida de propósito: serve de rollback e permite ao
+#   electron-updater fazer download diferencial (delta) em vez de baixar os
+#   95 MB inteiros.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      manter:
+        description: 'Quantas releases manter (mínimo 1)'
+        type: string
+        default: '2'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prune-releases
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apagar releases antigas
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MANTER_INPUT: ${{ inputs.manter }}
+        run: |
+          set -euo pipefail
+
+          MANTER="${MANTER_INPUT:-2}"
+          case "$MANTER" in ''|*[!0-9]*) MANTER=2 ;; esac
+          if [ "$MANTER" -lt 1 ]; then MANTER=1; fi
+          echo "Política: manter as $MANTER release(s) mais recentes."
+
+          # Ordena por versão de verdade (sort -V), não por data: uma release
+          # republicada teria data nova e bagunçaria a ordem.
+          TODAS=$(gh api --paginate "repos/$REPO/releases" \
+                    --jq '.[] | select(.draft == false) | .tag_name' \
+                  | sed 's/^v//' | sort -V -r | sed 's/^/v/')
+
+          TOTAL=$(printf '%s\n' "$TODAS" | grep -c . || true)
+          echo "Releases publicadas: $TOTAL"
+          printf '%s\n' "$TODAS" | sed 's/^/  /'
+
+          if [ "$TOTAL" -le "$MANTER" ]; then
+            echo "Nada a apagar (há $TOTAL, política mantém $MANTER)."
+            exit 0
+          fi
+
+          MANTIDAS=$(printf '%s\n' "$TODAS" | head -n "$MANTER")
+          APAGAR=$(printf '%s\n' "$TODAS" | tail -n +$((MANTER + 1)))
+
+          # Guarda dura: nunca deixar o repo sem release. Sem isso, um erro de
+          # parsing acima transformaria este job num apagador de frota.
+          if [ -z "$MANTIDAS" ]; then
+            echo "::error::Cálculo resultou em ZERO releases mantidas. Abortando sem apagar nada."
+            exit 1
+          fi
+
+          # A release que acabou de ser publicada nunca pode entrar na lista de
+          # exclusão, mesmo que a ordenação de versão a coloque atrás.
+          ATUAL="${{ github.event.release.tag_name }}"
+
+          echo "Mantendo:"; printf '%s\n' "$MANTIDAS" | sed 's/^/  ✓ /'
+
+          echo "Apagando:"
+          N=0
+          for TAG in $APAGAR; do
+            if [ -n "$ATUAL" ] && [ "$TAG" = "$ATUAL" ]; then
+              echo "  ~ $TAG (é a release recém-publicada — preservada)"
+              continue
+            fi
+            if gh release delete "$TAG" -R "$REPO" --yes --cleanup-tag; then
+              echo "  ✗ $TAG apagada (release + tag)"
+              N=$((N + 1))
+            else
+              echo "::warning::Falha ao apagar $TAG — seguindo."
+            fi
+          done
+
+          echo "Total apagado: $N"
+          echo "### Releases podadas: $N" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$MANTIDAS" | sed 's/^/- mantida: /' >> "$GITHUB_STEP_SUMMARY"
